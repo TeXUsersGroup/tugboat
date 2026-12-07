@@ -39,6 +39,7 @@
 \def\CSS       {\acro{CSS}}
 \def\CTXTOOLS  {{\tt ctxtools}}
 \def\CWEB      {\acro{CWEB}}
+\def\DANTE     {\acro{DANTE}}
 \def\DOM       {\acro{DOM}}
 \def\DVIPDFMX  {\DVIPDFMx}
 \def\DVIPSONE  {\acro{DVIPS\-ONE}}
@@ -223,6 +224,7 @@
 \def\ctxlua#1{}
 \def\ctxluabuffer[#1]{}
 \def\dd{d}
+\def\de{}
 \def\definecolor[#1][#2]{}
 \def\definedescription[#1][#2]{}
 \def\definefont[#1]#2[#3]{}
@@ -235,6 +237,7 @@
 \def\enabledirectives[#1]{}
 \def\externalfigure[#1]#2[#3]{\centerline{\includegraphics[#3]{#1}}}
 \NewDocumentCommand\floor{om}{\lfloor#2\rfloor}
+\def\filename{\texttt}
 \def\from{\tbsurl}
 \def\getnamedglyphdirect{}
 \def\gradient{\nabla}
@@ -245,6 +248,7 @@
 \def\ii{i\,}
 \def\im#1{\(#1\)}
 \def\in#1[#2]{#1~\ref{#2}}
+\def\inmargin{}
 \def\inrightmargin{\marginpar}
 \def\loadtypescriptfile[#1]{}
 \def\logo[#1]#2{}
@@ -285,6 +289,7 @@
 \def\tex{\cs}
 \def\texdefinition#1#2{}
 \def\tf{\rm}
+\def\tfx{\rm}
 \def\tttf{\tt}
 \def\ttx{\tt}
 \def\tx{\tt}
@@ -295,6 +300,7 @@
 \def\usemodule[#1]{}
 \def\useMPlibrary[#1]{}
 \def\UseMode#1{}
+\def\Web{\url}
 \def\zerocount{}
 
 \let\origfootnote=\footnote
@@ -343,8 +349,9 @@
 % + email 18sep25. \starttyping ... \stoptyping, ignoring optional argument.
 \NewDocumentCommand\starttyping{}{\startverbatim\xstarttyping}
 %
-% Same, for \startbuffer.
+% Same, for \startbuffer and \startTEX.
 \NewDocumentCommand\startverbatimbuffer{}{\startverbatim\xstartbuffer}
+\NewDocumentCommand\startTEX{}{\startverbatim\xstartTEX}
 %
 \NewDocumentCommand\gobbleopt{O{}}{} % ignore an optional argument
 %
@@ -354,6 +361,10 @@
 %
 % finish \startbuffer
 \expanded{\def\noexpand\xstartbuffer#1\@backslashchar stopbuffer}{%
+  \stopverbatim{#1}}
+%
+% finish \startbuffer
+\expanded{\def\noexpand\xstartTEX#1\@backslashchar stopTEX}{%
   \stopverbatim{#1}}
 %
 % Common start of verbatim; arg is the command to finish with.
@@ -392,11 +403,12 @@
 
 \def\startAbstract{\begin{abstract}}
 \let\StartAbstract=\startAbstract
+\let\noAbstract\relax
 %
 \def\stopAbstract{\end{abstract}}
 \let\StopAbstract=\stopAbstract
 
-\def\startArticle{}%\begin{document}\maketitle}
+\NewDocumentCommand\startArticle{o}{}
 \let\StartArticle=\startArticle
 %
 \def\tubaftersignature{} % hook for splicing
@@ -478,8 +490,6 @@
   \rightskip=\tubquotationrightmargin \relax}
 \def\stopquotation{\end{origquotation}\par\smallskip}
 
-\def\startTEX{\starttyping}
-
 \long\def\starttexdefinition#1\stoptexdefinition{}
 \long\def\startTEXpage#1\stopTEXpage{}
 
@@ -498,7 +508,7 @@
 \def\stopsubsection{}
 
 \def\startsubsubject[title=#1]{\subsection{#1}}
-\def\stopsubject{}
+\def\stopsubsubject{}
 
 \def\startsubsubsection[title=#1]{\subsubsection{#1}}
 \def\stopsubsubsection{}
