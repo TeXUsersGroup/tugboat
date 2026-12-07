@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+# $Id$
+# /// script
+# requires-python = "~= 3.11.0"  # The newest version currently in Alma 8.
+# dependencies = [
+#     "pdfminer.six == 20260107",
+#     "fonttools == 4.62.1",
+# ]
+# ///
+# 
+# See example invocations in backup.tug.org:/home/karl/tex/proof/,
+# and probably run it there, due to Python dependencies.
+#
+# The general idea is to run this on the Proof.pdf that we receive from
+# Cadmus, and the tb*complete.pdf that we generate ourselves.
+# 
+# It started with the problem that Cadmus gave us a proof with missing
+# f-ligatures in a (the first) tagged PDF paper, sojka-mittelbach in
+# 47:1. On backup.tug.org, in /home/tugbackup/home/tubprod/47-1/proof/
+# there is a file 001_144_text.p7.pdf which has the missing ligatures.
+#
+# Also for 47:1, the tb147complete.pdf file had lost monochrome bitmap
+# images in bien-rvw, e.g., on page 37. Turns into black squares or just
+# missing, depending on the PDF viewer. Not sure if that one is or can
+# be detected here.
+
+###############
+### Imports ###
+###############
+
+import logging
+import re
+import unicodedata
+from argparse import ArgumentParser
+from collections.abc import Callable, Iterator
+from functools import cache, cached_property, total_ordering
+from io import BufferedReader, BytesIO
+from math import isclose
+from pathlib import Path
+from pprint import pp as pprint
+from sys import exit, stderr
+from types import MappingProxyType, TracebackType
+from typing import Literal, NamedTuple, Self, TypeAlias, cast, final
+
+from fontTools import cffLib, ttLib
+from fontTools.misc import eexec
+from pdfminer import settings
+from pdfminer.encodingdb import name2unicode
+from pdfminer.glyphlist import glyphname2unicode
+from pdfminer.latin_enc import ENCODING
+from pdfminer.pdfcolor import PDFColorSpace
+from pdfminer.pdfdevice import PDFTextDevice
+from pdfminer.pdfdocument import PDFDocument
+from pdfminer.pdffont import PDFCIDFont, PDFFont, PDFSimpleFont
+from pdfminer.pdfinterp import (
+    PDFGraphicState,
+    PDFPageInterpreter,
+    PDFResourceManager,
+)
+from pdfminer.pdfpage import PDFPage
+from pdfminer.pdfparser import PDFParser
+from pdfminer.pdftypes import PDFObjRef, int_value, resolve1, stream_value
+from pdfminer.psparser import PSLiteral, PSSyntaxError
+from pdfminer.utils import Matrix
+
+
+########################
+### Type Definitions ###
+########################
+
+_Action: TypeAlias = Callable[[list[Path]], bool]
+
+if not hasattr(__builtins__, "frozendict"):
+    frozendict = MappingProxyType
+
+
+class _ResourceManager(PDFResourceManager):
+    def get_font(self, objid: object, spec: dict) -> PDFFont:
+        # Name values (e.g. /BaseFont) may legally be indirect references;
+        # pdfminer expects them direct, so resolve them first.
+        spec = {k: r if isinstance(r := resolve1(v), PSLiteral) else v for k, v in spec.items()}
+        font = super().get_font(objid, spec)
+        font.spec = spec  # Simple fonts need /Encoding and /CharProcs later.
+        return font
+
+
+@total_ordering
+class InvalidPDFError(Exception):
+    """Raised when the PDF file is invalid."""
+
+    file: Path | None
+    font: "Font | PDFFont | None"
+    reason: str
+
+    def __init__(
+        self, file: Path | None, font: "Font | PDFFont | None", reason: str
+    ) -> None:
+        self.file = file
+        self.reason = reason
+        self.font = font
+        super().__init__(f"{file} ({font}): {reason}")
+
+    def __ge__(self, other: object) -> bool:
+        if not isinstance(other, InvalidPDFError):
+            return NotImplemented
+
+        return (self.file, self.font, self.reason) >= (
+            other.file,
+            other.font,
+            other.reason,
+        )
+
+    def fmt(self, with_font_name: bool = False) -> str:
+        """Format the error for display."""
+
+        return f"{_COLOURS['red']}InvalidPDFError(font={self.font}, reason={self.reason}){_COLOURS['reset']}"
+
+
+class HiddenBytes(bytes):
+    def __repr__(self) -> str:
+        return f"<{len(self)} bytes>"
+
+    def __eq__(self, other: object) -> bool:
+        """HiddenBytes are equal if their sizes are within 25% of each other."""
+
+        if not isinstance(other, HiddenBytes):
+            return NotImplemented
+
+        return isclose(len(self), len(other), rel_tol=0.25, abs_tol=2)
+
+    def __hash__(self) -> int:
+        return super().__hash__()
+
+
+class Character(NamedTuple):
+    """Represents a character in a font."""
+
+    # Required properties.
+    font_name: str
+    cid: int
+
+    # Optional properties
+    cidset: Literal[True] | None
+    codepoints: tuple[int, ...] | None
+    text: str | None
+    cff: HiddenBytes | None  # Glyph program (Type 1/TrueType/Type 3 too).
+
+    def __bool__(self) -> bool:
+        """A FontCharacter is `True` iff none of its properties are `None`."""
+
+        return (
+            self.cidset is not None
+            and self.codepoints is not None
+            and self.cff is not None
+        )
+
+    def fmt(self, with_font_name: bool = False) -> str:
+        """Format the character for display."""
+
+        keys = list(self._fields)
+        if not with_font_name:
+            keys.remove("font_name")
+
+        values: list[str] = []
+        cls_name = f"{_COLOURS['green']}Character{_COLOURS['reset']}"
+        for key in keys:
+            value = getattr(self, key)
+            if value is None:
+                value = f"{_COLOURS['red']}None{_COLOURS['reset']}"
+                cls_name = f"{_COLOURS['red']}Character{_COLOURS['reset']}"
+            else:
+                value = repr(value)
+
+            values.append(f"{key}={value}")
+
+        return f"{cls_name}({', '.join(values)})"
+
+
+########################
+### Global Variables ###
+########################
+
+_actions: dict[str, tuple[str | None, _Action]] = {}
+settings.STRICT = True
+_INDENT = " " * 4
+
+_COLOURS = {
+    "red": "\x1b[31m",
+    "green": "\x1b[32m",
+    "reset": "\x1b[0m",
+}
+
+# Code -> glyph name for the standard simple-font encodings.
+# ponytail: no MacExpertEncoding in pdfminer; fonts using it report missing characters.
+_ENCODINGS = {
+    name: {codes[i]: glyph for glyph, *codes in ENCODING if codes[i] is not None}
+    for i, name in enumerate(
+        ("StandardEncoding", "MacRomanEncoding", "WinAnsiEncoding")
+    )
+}
+
+# fontTools warns about harmless quirks (e.g. "extra bytes in post.stringData").
+logging.getLogger("fontTools").setLevel(logging.ERROR)
+
+
+#########################
+### Utility Functions ###
+#########################
+
+
+def _relative_path(path: Path) -> str:
+    """Get the relative path of a file."""
+
+    try:
+        cwd = Path.cwd().absolute()
+        path = path.absolute()
+        return str(path.relative_to(cwd))
+    except ValueError:
+        return str(path)
+
+
+def _codepoint_to_char(codepoint: int) -> str:
+    """Convert a Unicode codepoint to a character."""
+
+    try:
+        char = chr(codepoint)
+    except ValueError:
+        return f"<invalid: U+{codepoint:04X}>"
+
+    primary, secondary = unicodedata.category(char)
+    match primary, secondary:
+        case "C", "o":
+            return f"<private: U+{codepoint:04X}>"
+        case "C", _:
+            return f"<special: U+{codepoint:04X}>"
+        case "Z", _:
+            return f"<whitespace: U+{codepoint:04X}>"
+        case _, _:
+            return char
+
+
+def _msg(msg: str, indent: int = 0) -> None:
+    """Print a message with the given indentation."""
+
+    if getattr(_msg, "_last_indent", -1) > indent:
+        print(file=stderr)
+    print(f"{_INDENT * indent}{msg}", file=stderr)
+    _msg._last_indent = indent  # pyright: ignore[reportFunctionMemberAccess]
+
+
+#####################
+### PDF Functions ###
+#####################
+
+
+class _FontAnalyzerDevice(PDFTextDevice):
+    """Analyzes the fonts used in a PDF file."""
+
+    def __init__(self, rsrcmgr: PDFResourceManager) -> None:
+        """Initialize the device."""
+
+        self._current_page: set[Character | InvalidPDFError] = set()
+        self._all_pages: set[Character | InvalidPDFError] = set()
+        self._all_fonts: set[Font] = set()
+        super().__init__(rsrcmgr)
+
+    def reset_page(self) -> None:
+        """Resets the collected characters."""
+
+        self._current_page.clear()
+
+    @property
+    def current_page(self) -> frozenset[Character | InvalidPDFError]:
+        """Get the collected characters."""
+
+        return frozenset(self._current_page)
+
+    @property
+    def all_pages(self) -> frozenset[Character | InvalidPDFError]:
+        """Get the collected characters from all pages."""
+
+        return frozenset(self._all_pages)
+
+    def render_char(
+        self,
+        matrix: Matrix,
+        font: PDFFont,
+        fontsize: float,
+        scaling: float,
+        rise: float,
+        cid: int,
+        ncs: PDFColorSpace,
+        graphicstate: PDFGraphicState,
+    ) -> float:
+        """Handle each character rendered in the PDF file."""
+
+        used_font: Font = Font(font)
+        self._all_fonts.add(used_font)
+
+        character = used_font[cid]
+        self._current_page.add(character)
+        self._all_pages.add(character)
+
+        return super().render_char(
+            matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate
+        )
+
+
+@final
+class FontAnalyzer:
+    """Analyzes the fonts used in a PDF file."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._file: BufferedReader | None = None
+        self._doc: PDFDocument | None = None
+        self._device: _FontAnalyzerDevice | None = None
+        self._interpreter: PDFPageInterpreter | None = None
+
+    def __enter__(self) -> Self:
+        self._file = self._path.open("rb")
+
+        parser = PDFParser(self._file)
+        self._doc = PDFDocument(parser)
+        rsrcmgr = _ResourceManager()
+        self._device = _FontAnalyzerDevice(rsrcmgr)
+        self._interpreter = PDFPageInterpreter(rsrcmgr, self._device)
+
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+        if isinstance(exc_value, PSSyntaxError):
+            raise InvalidPDFError(
+                self._path, None, "Parsing failed, maybe the file is corrupted?"
+            ) from exc_value
+
+        if isinstance(exc_value, InvalidPDFError) and exc_value.file is None:
+            exc_value.file = self._path
+
+    @property
+    def pages(
+        self,
+    ) -> Iterator[tuple[int, frozenset[Character | InvalidPDFError]]]:
+        """Get the pages of the PDF file."""
+
+        if (
+            self._doc is None
+            or self._interpreter is None
+            or self._device is None
+        ):
+            raise RuntimeError("FontAnalyzer is not initialized")
+
+        for i, page in enumerate(PDFPage.create_pages(self._doc), start=1):
+            self._device.reset_page()
+            self._interpreter.process_page(page)
+            yield (i, self._device.current_page)
+
+    @cached_property
+    def fonts(self) -> frozenset["Font"]:
+        """Get the fonts used in the PDF file."""
+
+        if self._device is None:
+            raise RuntimeError("FontAnalyzer is not initialized")
+
+        for _ in self.pages:
+            pass
+
+        return frozenset(self._device._all_fonts)
+
+
+@final
+@total_ordering
+class Font:
+    """Represents a font used in a PDF file."""
+
+    @cache
+    def __new__(cls, font: PDFFont) -> Self:
+        """Cache the created Font instances based on the underlying PDFFont."""
+
+        self = super().__new__(cls)
+        return self
+
+    def __init__(self, font: PDFFont) -> None:
+        """Initialize the Font instance."""
+
+        # The cached "__new__()" still calls "__init__()" every time, so only
+        # continue if this instance has not yet been initialized.
+        if getattr(self, "_initialized", False):
+            return
+        else:
+            self._initialized = True
+
+        # Get the font properties.
+        self.name: str = font.fontname
+        characters: dict[int, Character | InvalidPDFError] = {}
+
+        try:
+            if isinstance(font, PDFSimpleFont):
+                self._cidset, self._to_unicode, self._cff = self._get_simple(
+                    font
+                )
+            else:
+                self._cidset = self._get_cidset(font)
+                self._to_unicode = self._get_to_unicode(font)
+                self._cff = self._get_glyphs(font)
+            self._text = self._get_text(self._to_unicode)
+        except InvalidPDFError as e:
+            # If we run into an error, make the font empty.
+            self._cidset = frozenset()
+            self._to_unicode = frozendict({})
+            self._text = frozendict({})
+            self._cff = frozendict({})
+            characters[0] = e
+
+        # Get the list of characters used in this font.
+        for cid in self._cidset | self._to_unicode.keys() | self._cff.keys():
+            cidset = cid in self._cidset or None
+            codepoints = self._to_unicode.get(cid)
+            text = self._text.get(cid)
+            cff = self._cff.get(cid, None)
+
+            # If a character is *only* in the /ToUnicode data, skip it, since
+            # extra characters are permitted there.
+            if codepoints is not None and cidset is None and cff is None:
+                continue
+
+            characters[cid] = Character(
+                cid=cid,
+                font_name=self.name,
+                cidset=cidset,
+                codepoints=codepoints,
+                text=text,
+                cff=cff,
+            )
+
+        self.characters = frozendict(characters)
+        """The characters available in this font, indexed by their CID."""
+
+        # Cache the hash value, since it's fairly slow to compute.
+        self._hash = hash((
+            self.name.split("+")[-1],
+            self._cidset,
+            frozenset(self._to_unicode.items()),
+            frozenset(self._text.items()),
+            frozenset(self._cff.items()),
+        ))
+
+    def __getitem__(self, cid: int) -> Character | InvalidPDFError:
+        """Get the FontCharacter for a given CID."""
+
+        try:
+            return self.characters[cid]
+        except KeyError:
+            if isinstance(exception := self.characters.get(0), InvalidPDFError):
+                return exception
+            else:
+                return Character(
+                    font_name=self.name,
+                    cid=cid,
+                    cidset=cid in self._cidset or None,
+                    codepoints=self._to_unicode.get(cid),
+                    text=self._text.get(cid),
+                    cff=None,
+                )
+
+    def __repr__(self) -> str:
+        return f"Font(<{self.name}>)"
+
+    @staticmethod
+    def _get_cidset(font: PDFFont) -> frozenset[int]:
+        """Get the /CIDSet entry for the font."""
+
+        try:
+            cid_ref: PDFObjRef = font.descriptor["CIDSet"]
+        except KeyError:
+            raise InvalidPDFError(
+                file=None, font=font, reason="/CIDSet missing"
+            )
+
+        cid_bytes = stream_value(cid_ref).get_data()
+        return frozenset(
+            k
+            for k, _ in filter(
+                lambda entry: entry[1] == "1",
+                enumerate(
+                    f"{int.from_bytes(cid_bytes):0{len(cid_bytes) * 8}b}"
+                ),
+            )
+        )
+
+    @staticmethod
+    def _get_to_unicode(font: PDFFont) -> frozendict[int, tuple[int, ...]]:
+        """Get the /ToUnicode mapping for the font."""
+
+        if not isinstance(font, (PDFCIDFont, PDFSimpleFont)):
+            raise InvalidPDFError(
+                file=None,
+                font=font,
+                reason=f"Unsupported font type: {type(font).__name__}",
+            )
+
+        if font.unicode_map is None:
+            raise InvalidPDFError(
+                file=None, font=font, reason="/ToUnicode missing"
+            )
+
+        return frozendict({
+            k: tuple(ord(c) for c in v)
+            for k, v in font.unicode_map.cid2unichr.items()
+        })
+
+    @staticmethod
+    def _get_text(
+        to_unicode: frozendict[int, tuple[int, ...]],
+    ) -> frozendict[int, str]:
+        """Get the text representation of the characters in the font."""
+
+        return frozendict({
+            cid: "".join(
+                _codepoint_to_char(codepoint) for codepoint in codepoints
+            )
+            for cid, codepoints in to_unicode.items()
+        })
+
+    @staticmethod
+    def _get_glyphs(font: PDFFont) -> frozendict[int, HiddenBytes]:
+        """Get the glyphs used in the font."""
+
+        # Extract the stream from the PDF.
+        if font_file := font.descriptor.get("FontFile3"):
+            font_bytes = stream_value(font_file).get_data()
+        else:
+            kind = next((k for k in ("FontFile", "FontFile2") if k in font.descriptor), None)
+            raise InvalidPDFError(
+                file=None, font=font,
+                reason=f"Non-CFF font file (/{kind})" if kind else "Font file missing",
+            )
+
+        # Parse the font.
+        cff_set = cffLib.CFFFontSet()
+        cff_set.decompile(BytesIO(font_bytes), None)
+
+        if len(cff_set) != 1:
+            raise InvalidPDFError(
+                file=None, font=font, reason="CFF data invalid"
+            )
+
+        cff = cast(cffLib.TopDict, cff_set[0])
+
+        glyphs: dict[int, HiddenBytes] = {}
+        for name, charstring in dict(cff.CharStrings).items():
+            try:
+                cid = 0 if name == ".notdef" else int(name[3:], 10)
+            except ValueError:
+                try:
+                    cid = ord(glyphname2unicode[name])
+                except KeyError:
+                    raise InvalidPDFError(
+                        file=None,
+                        font=font,
+                        reason=f"Invalid glyph name: {name}",
+                    )
+            bytecode = HiddenBytes(charstring.bytecode)
+            glyphs[cid] = bytecode
+
+        return frozendict(glyphs)
+
+    @staticmethod
+    def _get_simple(
+        font: PDFSimpleFont,
+    ) -> tuple[
+        frozenset[int],
+        frozendict[int, tuple[int, ...]],
+        frozendict[int, HiddenBytes],
+    ]:
+        """Get the /CIDSet, /ToUnicode and glyph equivalents of a simple font.
+
+        Simple fonts use 1-byte character codes and have no /CIDSet: a code
+        maps to a glyph name through /Encoding, and the name to a glyph in
+        the font program. The optional /CharSet takes the place of /CIDSet,
+        and glyph names fill gaps in /ToUnicode (ISO 32000-1, 9.10.2).
+        """
+
+        glyphs, builtin, tt = Font._read_simple_program(font)
+        names = Font._get_encoding(font.spec, builtin)
+
+        # TrueType programs are looked up through their cmap (ISO 32000-1,
+        # 9.6.6.4), all others by glyph name.
+        program_names = names
+        if tt is not None:
+            program_names = {}
+            cmaps = [
+                (table, offset)
+                for (pid, eid), offset in (
+                    ((3, 0), 0xF000), ((3, 0), 0), ((1, 0), 0),
+                )
+                if (table := tt["cmap"].getcmap(pid, eid))
+            ]
+            unicode_cmap = tt["cmap"].getcmap(3, 1)
+            for code in range(256):
+                for table, offset in cmaps:
+                    if glyph := table.cmap.get(code + offset):
+                        program_names[code] = glyph
+                        break
+                else:
+                    if unicode_cmap and (
+                        unicode := glyphname2unicode.get(names.get(code, ""))
+                    ):
+                        if glyph := unicode_cmap.cmap.get(ord(unicode)):
+                            program_names[code] = glyph
+
+        cff = {
+            code: HiddenBytes(glyphs[glyph])
+            for code, glyph in program_names.items()
+            if glyph in glyphs and glyph != ".notdef"
+        }
+
+        if charset := resolve1(font.descriptor.get("CharSet")):
+            listed = set(charset.decode("latin-1").split("/")[1:])
+            cidset = frozenset(c for c, n in names.items() if n in listed)
+        else:
+            cidset = frozenset(cff)  # No /CharSet, nothing to cross-check.
+
+        to_unicode: dict[int, tuple[int, ...]] = {}
+        for code, name in names.items():
+            try:
+                to_unicode[code] = tuple(map(ord, name2unicode(name)))
+            except KeyError:
+                pass
+        if font.unicode_map is not None:
+            for code, text in font.unicode_map.cid2unichr.items():
+                to_unicode[code] = tuple(map(ord, text))
+
+        return cidset, frozendict(to_unicode), frozendict(cff)
+
+    @staticmethod
+    def _read_simple_program(
+        font: PDFSimpleFont,
+    ) -> tuple[dict[str, bytes], dict[int, str], ttLib.TTFont | None]:
+        """Get a simple font's glyphs by name and its built-in encoding."""
+
+        desc = font.descriptor
+        if procs := resolve1(font.spec.get("CharProcs")):  # Type 3
+            return (
+                {n: stream_value(p).get_data() for n, p in procs.items()},
+                {},
+                None,
+            )
+
+        if font_file := desc.get("FontFile3"):
+            font_file = stream_value(font_file)
+            if getattr(font_file.get("Subtype"), "name", None) != "Type1C":
+                raise InvalidPDFError(
+                    file=None, font=font, reason="Unsupported /FontFile3"
+                )
+            cff_set = cffLib.CFFFontSet()
+            cff_set.decompile(BytesIO(font_file.get_data()), None)
+            top = cast(cffLib.TopDict, cff_set[0])
+            if top.Encoding == "StandardEncoding":
+                builtin = _ENCODINGS["StandardEncoding"]
+            elif top.Encoding == "ExpertEncoding":
+                builtin = {}
+            else:
+                builtin = {
+                    c: n for c, n in enumerate(top.Encoding) if n != ".notdef"
+                }
+            glyphs = {
+                n: cs.bytecode for n, cs in dict(top.CharStrings).items()
+            }
+            return glyphs, builtin, None
+
+        if font_file := desc.get("FontFile"):  # Type 1
+            font_file = stream_value(font_file)
+            data = font_file.get_data()
+            clear_len = int_value(font_file["Length1"])
+            crypt_len = int_value(font_file["Length2"])
+            clear = data[:clear_len]
+            plain, _ = eexec.decrypt(
+                data[clear_len : clear_len + crypt_len], 55665
+            )
+
+            if re.search(rb"/Encoding\s+StandardEncoding\s+def", clear):
+                builtin = _ENCODINGS["StandardEncoding"]
+            else:
+                builtin = {
+                    int(c): n.decode()
+                    for c, n in re.findall(
+                        rb"dup\s+(\d+)\s*/(\S+)\s+put", clear
+                    )
+                }
+
+            if (pos := plain.find(b"/CharStrings")) < 0:
+                raise InvalidPDFError(
+                    file=None, font=font, reason="Type 1 /CharStrings unreadable"
+                )
+            # Each entry is "/name <len> RD <len binary bytes> ND".
+            entry = re.compile(rb"/([^\s/\[\]{}()<>%]+)\s+(\d+)\s+(?:RD|-\|) ")
+            glyphs = {}
+            while match := entry.search(plain, pos):
+                pos = match.end() + int(match[2])
+                glyphs[match[1].decode()] = plain[match.end() : pos]
+            return glyphs, builtin, None
+
+        if font_file := desc.get("FontFile2"):  # TrueType
+            tt = ttLib.TTFont(BytesIO(stream_value(font_file).get_data()))
+            glyf = tt["glyf"]
+            glyphs = {n: glyf[n].compile(glyf) for n in tt.getGlyphOrder()}
+            return glyphs, {}, tt
+
+        raise InvalidPDFError(file=None, font=font, reason="Font file missing")
+
+    @staticmethod
+    def _get_encoding(spec: dict, builtin: dict[int, str]) -> dict[int, str]:
+        """Map a simple font's character codes to glyph names (ISO 32000-1,
+        9.6.6). Without /BaseEncoding, an embedded font's built-in encoding
+        is the base."""
+
+        encoding, base = resolve1(spec.get("Encoding")), builtin
+        differences: dict[int, str] = {}
+        if isinstance(encoding, PSLiteral):
+            base = _ENCODINGS.get(encoding.name, {})
+        elif isinstance(encoding, dict):
+            if base_name := resolve1(encoding.get("BaseEncoding")):
+                base = _ENCODINGS.get(base_name.name, {})
+            code = 0
+            for item in resolve1(encoding.get("Differences", [])):
+                if isinstance(item, int):
+                    code = item
+                else:
+                    differences[code] = item.name
+                    code += 1
+        return base | differences
+
+    def __gt__(self, other: Self) -> bool:
+        """Compare two Font instances based on their properties."""
+
+        return self.name.split("+")[-1] > other.name.split("+")[-1]
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Font):
+            return NotImplemented
+
+        return hash(self) == hash(other)
+
+
+###############
+### Actions ###
+###############
+
+
+def _register_action(action: _Action) -> None:
+    """Register an action to be used in the command-line interface."""
+
+    _actions[action.__name__] = (action.__doc__, action)
+
+
+# Only a missing glyph changes the printed page. /CIDSet and /CharSet matter
+# for PDF/A conformance, Unicode values for copying, searching and screen
+# readers.
+_PROBLEMS = {
+    "missing glyph": "characters with missing glyphs (affects printing)",
+    "not in subset": (
+        "characters not listed in /CIDSet or /CharSet (does not affect printing)"
+    ),
+    "no Unicode": (
+        "characters without Unicode mapping (affects text extraction, not printing)"
+    ),
+}
+
+
+def _problem(character: Character) -> str:
+    """Classify a character that failed a check, most severe problem first."""
+
+    if character.cff is None:
+        return "missing glyph"
+    if character.cidset is None:
+        return "not in subset"
+    return "no Unicode"
+
+
+@_register_action
+def verify(paths: list[Path]) -> bool:
+    """Verify that the fonts are correctly embedded."""
+
+    totals = dict.fromkeys(_PROBLEMS, 0)
+    total_exceptions = 0
+    _msg("Problem characters:")
+    for path in paths:
+        _msg(f"{_relative_path(path)}:", indent=1)
+
+        with FontAnalyzer(path) as analyzer:
+            for page_num, characters in analyzer.pages:
+                _msg(f"Page {page_num}:", indent=2)
+
+                # Filter the characters to only those that are missing or
+                # invalid.
+                missing_characters = tuple(
+                    filter(
+                        lambda char: (
+                            isinstance(char, InvalidPDFError) or not char
+                        ),
+                        characters,
+                    )
+                )
+
+                # Iterate over the missing characters and print them.
+                for character in missing_characters:
+                    if isinstance(character, InvalidPDFError):
+                        total_exceptions += 1
+                        _msg(character.fmt(with_font_name=True), indent=3)
+                    else:
+                        kind = _problem(character)
+                        totals[kind] += 1
+                        _msg(
+                            f"{kind}: {character.fmt(with_font_name=True)}",
+                            indent=3,
+                        )
+
+                if not missing_characters:
+                    _msg(f"{_COLOURS['green']}Ok{_COLOURS['reset']}", indent=3)
+
+    status = True
+    if totals["missing glyph"] == 0:
+        _msg(f"{_COLOURS['green']}All glyphs are present.{_COLOURS['reset']}")
+    for kind, description in _PROBLEMS.items():
+        if totals[kind] > 0:
+            _msg(
+                f"{_COLOURS['red']}{totals[kind]} {description}.{_COLOURS['reset']}"
+            )
+            status = False
+
+    if total_exceptions > 0:
+        _msg(
+            f"{_COLOURS['red']}{total_exceptions} exceptions occurred.{_COLOURS['reset']}"
+        )
+        status = False
+    else:
+        _msg(f"{_COLOURS['green']}No exceptions occurred.{_COLOURS['reset']}")
+
+    return status
+
+
+@_register_action
+def show(paths: list[Path]) -> bool:
+    """Show the fonts used in the PDF file."""
+
+    _msg("All characters:")
+    for path in paths:
+        _msg(f"{_relative_path(path)}:", indent=1)
+
+        with FontAnalyzer(path) as analyzer:
+            fonts = analyzer.fonts
+
+        for font in sorted(fonts):
+            _msg(f"{font.name}:", indent=2)
+            for character in sorted(font.characters.values()):
+                _msg(character.fmt(), indent=3)
+
+    return True
+
+
+@_register_action
+def compare(paths: list[Path]) -> bool:
+    """Compare the fonts used in two PDF files."""
+
+    if len(paths) != 2:
+        _msg("Exactly two files must be provided for comparison.")
+        return False
+
+    _msg("Comparing fonts:", indent=0)
+    with (
+        FontAnalyzer(paths[0]) as analyzer_1,
+        FontAnalyzer(paths[1]) as analyzer_2,
+    ):
+        fonts_0 = {font.name: font for font in analyzer_1.fonts}
+        fonts_1 = {font.name: font for font in analyzer_2.fonts}
+
+    path_len = max(len(_relative_path(path)) for path in paths)
+
+    for name in sorted(
+        set(fonts_0) | set(fonts_1), key=lambda n: n.split("+")[-1]
+    ):
+        _msg(f"{name}:", indent=1)
+        font_0 = fonts_0.get(name)
+        font_1 = fonts_1.get(name)
+
+        if font_0 == font_1:
+            _msg("Identical", indent=2)
+            continue
+
+        elif font_0 is None:
+            _msg(
+                f"{_COLOURS['red']}Only in {_relative_path(paths[1])}{_COLOURS['reset']}",
+                indent=2,
+            )
+            continue
+
+        elif font_1 is None:
+            _msg(
+                f"{_COLOURS['red']}Only in {_relative_path(paths[0])}{_COLOURS['reset']}",
+                indent=2,
+            )
+            continue
+
+        for cid in sorted(set(font_0.characters) | set(font_1.characters)):
+            char_0 = font_0[cid]
+            char_1 = font_1[cid]
+
+            if char_0 == char_1:
+                continue
+
+            _msg(f"CID {cid}:", indent=2)
+            if char_0 != char_1:
+                _msg(
+                    f"{_relative_path(paths[0]):<{path_len}}: {char_0.fmt()}",
+                    indent=3,
+                )
+
+                _msg(
+                    f"{_relative_path(paths[1]):<{path_len}}: {char_1.fmt()}",
+                    indent=3,
+                )
+
+    return True
+
+
+###################
+### Entry Point ###
+###################
+
+
+def main() -> int:
+    """Checks the fonts used in a PDF file."""
+
+    parser = ArgumentParser(description=main.__doc__)
+
+    action_group = parser.add_mutually_exclusive_group(required=True)
+    for name, (help_text, action) in sorted(_actions.items()):
+        action_group.add_argument(
+            f"--{name}",
+            help=help_text,
+            action="store_const",
+            dest="action",
+            const=action,
+        )
+
+    parser.add_argument(
+        "files",
+        nargs="+",
+        type=Path,
+        help="The PDF files to check.",
+    )
+
+    args = parser.parse_args()
+    action: _Action = args.action
+    files: list[Path] = args.files
+
+    if action(files):
+        return 0
+    else:
+        _msg("Operation failed.")
+        return 1
+
+
+if __name__ == "__main__":
+    exit(main())
